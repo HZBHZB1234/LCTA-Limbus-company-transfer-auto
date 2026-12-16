@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from .universal import capstone_env
+from .universal.pipeline import detect_plaintext_metadata
 from .universal.pipeline import run as run_universal
 
 VERSION_DEFAULT = 39
@@ -90,10 +91,15 @@ def run_recovery(
         cancel_check = lambda: None  # noqa: E731
 
     if not metadata_path or not Path(metadata_path).is_file():
-        raise ValueError("请选择加密的 global-metadata.dat")
-    if not game_dll or not Path(game_dll).is_file():
+        raise ValueError("请选择 global-metadata.dat（明文/密文均可）")
+
+    # 明文标准 IL2CPP 不需要解密，也就不需要 capstone / GameAssembly.dll：
+    # 2026-12-03 起官方 metadata 已是明文，这是常态路线而非异常。
+    plain = bool(detect_plaintext_metadata(metadata_path)["plaintext"])
+
+    if not plain and (not game_dll or not Path(game_dll).is_file()):
         raise ValueError("请选择 GameAssembly.dll（定位/提取需要反汇编它）")
-    if not capstone_available():
+    if not plain and not capstone_available():
         detail = capstone_env.last_error()
         raise RuntimeError(
             "缺少 capstone 反汇编库：请先在页面「步骤 1」点击「一键安装 capstone」，"
@@ -106,7 +112,7 @@ def run_recovery(
 
     cancel_check()
     report = run_universal(
-        str(Path(game_dll)),
+        str(Path(game_dll)) if game_dll else "",
         str(Path(metadata_path)),
         version=version,
         out_dir=run_dir,
@@ -176,6 +182,7 @@ def run_recovery(
 
 
 _STAGE_LABELS = {
+    "detect": "形态判定（明文直通）",
     "locate": "定位（解密入口候选）",
     "extract": "参数提取",
     "verify": "结构验证",

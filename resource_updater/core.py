@@ -41,9 +41,39 @@ atexit.register(_stop_live_aria2_clients)
 USER_AGENT = "UnityPlayer/6000.3.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 X_REQUESTED_WITH = "this_is_header_value"
 LOCALIZE_LANGUAGES = ("jp", "en", "kr")
+# 游戏侧 TextAssetPatchConfig 的序列化值（resources.assets）：
+#   _remoteUrlLocalize = https://downloadcommon.limbuscompanycdn.org/l<日期>_<hash>
+#   _localizeDataPath  = Assets/Resources_moved/Localize
+#   _localizePatchInfoFilePath = Assets/LocalizePatch/LocalizePatchInfo.json
+# 2026-11-26 版起 localize_{lang}.zip 落在 _localizeDataPath 下；
+# 旧路径 Assets/LocalizePatch/localize_{lang}.zip 在新 token 上返回 404。
+CDN_COMMON_ROOT = "https://downloadcommon.limbuscompanycdn.org"
+LOCALIZE_DATA_PATH = "Assets/Resources_moved/Localize"
+LOCALIZE_PATCH_INFO_PATH = "Assets/LocalizePatch/LocalizePatchInfo.json"
+LOCALIZE_ZIP_URL = (
+    CDN_COMMON_ROOT + "/{token}/" + LOCALIZE_DATA_PATH + "/localize_{lang}.zip"
+)
+LOCALIZE_PATCH_INFO_URL = CDN_COMMON_ROOT + "/{token}/" + LOCALIZE_PATCH_INFO_PATH
 FINGERPRINT_FILES = (
     Path("LimbusCompany.exe"),
 )
+
+
+def _md5_hex(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+def _safe_posix_relative(path: str) -> Optional[PurePosixPath]:
+    """把清单/压缩包里的相对路径过滤成可直接 join 到游戏目录的安全路径。"""
+    relative = PurePosixPath(path)
+    if not relative.parts or relative.is_absolute():
+        return None
+    if any(
+        part in ("", ".", "..") or ":" in part or "\\" in part
+        for part in relative.parts
+    ):
+        return None
+    return relative
 
 ProgressCallback = Callable[[str, str, Optional[float]], None]
 
@@ -958,13 +988,177 @@ class ResourceUpdater:
             "bundle_meta": bundle_meta,
         }
 
+    def _get_bytes_with_retry(
+        self,
+        channel: str,
+        url: str,
+        description: str = "",
+        include_xrw: bool = False,
+        timeout: int = 60,
+    ) -> Optional[bytes]:
+        """下载小文件到内存；失败按 retry_max 退避重试，最终失败返回 None。"""
+        label = description or PurePosixPath(url).name
+        attempts = 1 + self.retry_max
+        for attempt in range(attempts):
+            try:
+                return http_get(url, include_xrw, timeout=timeout)
+            except (DownloadCancelled, FileNotFoundError):
+                raise
+            except Exception:
+                if attempt >= self.retry_max:
+                    return None
+                self.report(
+                    channel,
+                    "{} 获取失败，{:.0f} 秒后自动重试（第 {}/{} 轮）".format(
+                        label, self.retry_delay, attempt + 1, self.retry_max
+                    ),
+                    level=logging.WARNING,
+                )
+                self._sleep_cancel(self.retry_delay)
+        return None
+
+    def _fetch_localize_patch_info(self, token: str) -> Optional[Dict[str, Any]]:
+        """读取 LocalizePatchInfo.json（官方本地化文件清单）。
+
+        清单给出每个文件相对游戏目录的路径与 Hash/Size，用于：① 找出语言目录
+        之外、需要逐文件下载的根级文件（游戏自身也是这么做的）；② 校验 zip
+        内容是否与清单一致。获取失败不影响语言包更新，仅降级告警。
+        """
+        url = LOCALIZE_PATCH_INFO_URL.format(token=token)
+        self.report("localize", "正在读取本地化补丁清单", 0.05)
+        payload = self._get_bytes_with_retry(
+            "localize", url, description="本地化补丁清单"
+        )
+        if payload is None:
+            self.report(
+                "localize",
+                "本地化补丁清单获取失败，跳过根级文件与一致性校验: {}".format(url),
+                level=logging.WARNING,
+            )
+            return None
+        try:
+            data = json.loads(payload.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.report(
+                "localize",
+                "本地化补丁清单解析失败，跳过校验: {}".format(exc),
+                level=logging.WARNING,
+            )
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("Files"), dict):
+            self.report(
+                "localize",
+                "本地化补丁清单结构异常（缺少 Files），跳过校验",
+                level=logging.WARNING,
+            )
+            return None
+        _log_manager.debug(
+            "[游戏资源更新/localize] 补丁清单读取成功: {}，Version={}，文件 {} 个".format(
+                url, data.get("Version"), len(data["Files"])
+            )
+        )
+        return data
+
+    def _update_localize_root_files(
+        self, token: str, patch_info: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """逐文件更新 Localize 根级清单（etc/VoiceTable.json、RemoteLocalizeFileList.json 等）。
+
+        这些文件不在 localize_{lang}.zip 里，游戏按清单逐文件下载；失败只告警，
+        不计入 failed（缺失时游戏自带的副本仍然可用）。
+        """
+        summary: Dict[str, Any] = {"updated": 0, "skipped": 0, "warnings": []}
+        patch_files = (patch_info or {}).get("Files")
+        if not isinstance(patch_files, dict):
+            return summary
+        localize_prefix = PurePosixPath(LOCALIZE_DATA_PATH).parts
+        targets = []
+        for key, entry in patch_files.items():
+            relative = _safe_posix_relative(str(key))
+            if relative is None or not isinstance(entry, dict):
+                continue
+            parts = relative.parts
+            if parts[: len(localize_prefix)] != localize_prefix:
+                continue  # 只处理 Localize 目录下的文件
+            if (
+                len(parts) > len(localize_prefix)
+                and parts[len(localize_prefix)] in LOCALIZE_LANGUAGES
+            ):
+                continue  # 语言目录由 localize_{lang}.zip 提供
+            targets.append((relative, str(key), entry))
+        if not targets:
+            return summary
+        targets.sort(key=lambda item: item[1])
+        for index, (relative, key, entry) in enumerate(targets):
+            self._check_cancel()
+            destination = self.game.data_dir.joinpath(*relative.parts)
+            expected_hash = str(entry.get("Hash") or "").strip().lower()
+            expected_size = int(entry.get("Size") or 0)
+            if expected_hash and destination.is_file():
+                existing = destination.read_bytes()
+                if _md5_hex(existing) == expected_hash and (
+                    not expected_size or len(existing) == expected_size
+                ):
+                    summary["skipped"] += 1
+                    continue
+            url = "{}/{}/{}".format(CDN_COMMON_ROOT, token, key)
+            content = self._get_bytes_with_retry(
+                "localize", url, description=relative.name
+            )
+            if content is None:
+                summary["warnings"].append(
+                    {"name": key, "url": url, "reason": "下载失败"}
+                )
+            elif expected_size and len(content) != expected_size:
+                summary["warnings"].append(
+                    {
+                        "name": key,
+                        "url": url,
+                        "reason": "大小不符 {} != {}".format(len(content), expected_size),
+                    }
+                )
+            elif expected_hash and _md5_hex(content) != expected_hash:
+                summary["warnings"].append(
+                    {"name": key, "url": url, "reason": "哈希与官方清单不符"}
+                )
+            else:
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    temp_path = destination.with_name(destination.name + ".part")
+                    temp_path.write_bytes(content)
+                    temp_path.replace(destination)
+                    summary["updated"] += 1
+                except OSError as exc:
+                    summary["warnings"].append(
+                        {"name": key, "url": url, "reason": str(exc)}
+                    )
+            self.report(
+                "localize",
+                "正在更新本地化清单文件 {}/{}".format(index + 1, len(targets)),
+                (index + 1) / len(targets),
+            )
+        for warning in summary["warnings"]:
+            self.report(
+                "localize",
+                "本地化清单文件未更新: {} ({})".format(
+                    warning["name"], warning["reason"]
+                ),
+                level=logging.WARNING,
+            )
+        return summary
+
     def update_localize(
         self, manifest: Dict[str, Any], languages: Sequence[str]
     ) -> Dict[str, Any]:
         selected = [language for language in languages if language in LOCALIZE_LANGUAGES]
         if not selected:
             return {"updated": 0, "failed": 0, "failed_items": []}
-        zip_dir = self.work_dir / "downloads" / str(manifest["tokens"]["l"])
+        token = str(manifest["tokens"]["l"])
+        patch_info = self._fetch_localize_patch_info(token)
+        localize_root = self.game.data_dir.joinpath(
+            *PurePosixPath(LOCALIZE_DATA_PATH).parts
+        )
+        zip_dir = self.work_dir / "downloads" / token
         zip_dir.mkdir(parents=True, exist_ok=True)
         tasks = []
         zip_paths = {}
@@ -973,10 +1167,7 @@ class ResourceUpdater:
             zip_paths[language] = zip_path
             sidecar = Path(str(zip_path) + ".aria2")
             if not zip_path.is_file() or zip_path.stat().st_size == 0 or sidecar.exists():
-                url = (
-                    "https://downloadcommon.limbuscompanycdn.org/{}/Assets/LocalizePatch/"
-                    "localize_{}.zip"
-                ).format(manifest["tokens"]["l"], language)
+                url = LOCALIZE_ZIP_URL.format(token=token, lang=language)
                 tasks.append((url, zip_path, False, False, None, False))
         localize_retried = 0
         if tasks:
@@ -995,10 +1186,15 @@ class ResourceUpdater:
                     localize_retried += max(0, attempts - 1)
 
         updates = []
+        zip_report: Dict[str, Dict[str, int]] = {}
+        patch_files = (patch_info or {}).get("Files") or {}
         for language, zip_path in zip_paths.items():
             self._check_cancel()
             if not zip_path.is_file():
                 raise DownloadError("本地化压缩包不存在: {}".format(zip_path))
+            entry_count = 0
+            mismatch = 0
+            unknown = 0
             try:
                 with zipfile.ZipFile(zip_path) as archive:
                     invalid = archive.testzip()
@@ -1008,28 +1204,53 @@ class ResourceUpdater:
                     for info in archive.infolist():
                         if info.is_dir() or not info.filename.startswith(prefix):
                             continue
-                        relative = PurePosixPath(info.filename[len(prefix):])
-                        if (
-                            not relative.parts
-                            or relative.is_absolute()
-                            or any(
-                                part in ("", ".", "..") or ":" in part or "\\" in part
-                                for part in relative.parts
-                            )
-                        ):
+                        relative = _safe_posix_relative(info.filename[len(prefix):])
+                        if relative is None:
                             continue
-                        destination = (
-                            self.game.data_dir
-                            / "Assets" / "Resources_moved" / "Localize" / language
-                            / Path(*relative.parts)
-                        )
                         content = archive.read(info)
+                        entry_count += 1
+                        if isinstance(patch_files, dict) and patch_files:
+                            key = "{}/{}/{}".format(
+                                LOCALIZE_DATA_PATH, language, relative.as_posix()
+                            )
+                            expected = patch_files.get(key)
+                            if isinstance(expected, dict):
+                                expected_hash = (
+                                    str(expected.get("Hash") or "").strip().lower()
+                                )
+                                expected_size = int(expected.get("Size") or 0)
+                                if (
+                                    expected_hash
+                                    and _md5_hex(content) != expected_hash
+                                ) or (
+                                    expected_size and len(content) != expected_size
+                                ):
+                                    mismatch += 1
+                            else:
+                                unknown += 1
+                        destination = (
+                            localize_root / language / Path(*relative.parts)
+                        )
                         if not destination.is_file() or destination.read_bytes() != content:
                             updates.append((destination, content))
             except zipfile.BadZipFile as exc:
                 zip_path.unlink(missing_ok=True)
                 Path(str(zip_path) + ".aria2").unlink(missing_ok=True)
                 raise DownloadError("本地化压缩包损坏: {}".format(zip_path)) from exc
+            zip_report[language] = {
+                "files": entry_count,
+                "hash_mismatch": mismatch,
+                "not_in_patch_info": unknown,
+            }
+            if mismatch:
+                self.report(
+                    "localize",
+                    "{} 包内有 {} 个文件与官方清单 Hash 不一致"
+                    "（CDN 侧 zip 落后于清单，按压缩包内容写入）".format(
+                        language, mismatch
+                    ),
+                    level=logging.WARNING,
+                )
 
         failed = updated = 0
         failed_items = []
@@ -1058,12 +1279,22 @@ class ResourceUpdater:
                 "正在应用本地化文件 {}/{}".format(index + 1, len(updates)),
                 (index + 1) / len(updates) if updates else 1.0,
             )
-        self.report("localize", "本地化更新完成：{} 个文件".format(updated), 1.0)
+        root_summary = self._update_localize_root_files(token, patch_info)
+        self.report(
+            "localize",
+            "本地化更新完成：{} 个文件，根级清单文件更新 {} 个".format(
+                updated, root_summary["updated"]
+            ),
+            1.0,
+        )
         return {
             "updated": updated,
             "failed": failed,
             "failed_items": failed_items,
             "retried": localize_retried,
+            "root_files": root_summary,
+            "zip_report": zip_report,
+            "patch_info_version": (patch_info or {}).get("Version"),
         }
 
     def _existing_bundle_mapping(self) -> Dict[str, str]:

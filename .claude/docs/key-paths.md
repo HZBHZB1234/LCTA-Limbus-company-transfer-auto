@@ -1,6 +1,6 @@
 # LCTA Key Path Tracing
 
-<!-- Last updated: 2026-11-14 (Metadata 恢复 capstone 安装链路：惰性加载 + 装后同进程可用) -->
+<!-- Last updated: 2026-12-02 (游戏资源更新：localize zip 地址改为游戏自身的 Assets/Resources_moved/Localize 前缀 + 根级清单文件逐文件更新) -->
 
 
 Feature-to-code call chain traces. Each section maps a user-visible feature to the exact files in execution order.
@@ -1085,7 +1085,14 @@ Manual path:
           → GameInfo.extract_tokens()            settings.json → S token; resources.assets → L token
           → GameInfo.catalog_url()               remote .hash location → matching catalog .bin URL
           → localize selected:
-              token-scoped localize_<lang>.zip → safe extraction into
+              …/{token}/Assets/Resources_moved/Localize/localize_<lang>.zip
+              （前缀取自游戏 TextAssetPatchConfig._localizeDataPath；2026-11-26 版起
+                CDN 已从 Assets/LocalizePatch/ 迁到该前缀，旧前缀在现网 token 上 404）
+              → …/{token}/Assets/LocalizePatch/LocalizePatchInfo.json 列出全部文件
+                Hash/Size：语言目录由 zip 提供；语言目录之外（Localize 根与 etc/）的
+                文件逐文件下载并校验后落盘；同时统计 zip 与清单的 Hash 差异（只告警，
+                CDN 侧 zip 可能落后于清单）
+              → safe extraction into
               LimbusCompany_Data/Assets/Resources_moved/Localize/<lang>/
           → Bundle selected:
               remote catalog_S1.bin with game-compatible Unity headers (local catalog fallback)

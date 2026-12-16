@@ -1,3 +1,4 @@
+import hashlib
 import json
 import zipfile
 from pathlib import Path
@@ -100,15 +101,62 @@ def test_parse_catalog_extracts_bundle_cache_keys(tmp_path):
     assert metadata[bundle_name] == {"inner": inner, "outer": outer}
 
 
-def test_localize_update_uses_token_scoped_zip_and_blocks_traversal(tmp_path):
+def test_localize_zip_url_uses_resources_moved_path():
+    """2026-11-26 版起 zip 落在游戏的 _localizeDataPath 下，旧前缀已 404。"""
+    url = updater_core.LOCALIZE_ZIP_URL.format(token="l20261126_abc", lang="en")
+    assert url == (
+        "https://downloadcommon.limbuscompanycdn.org/l20261126_abc/"
+        "Assets/Resources_moved/Localize/localize_en.zip"
+    )
+    assert updater_core.LOCALIZE_PATCH_INFO_URL.format(token="l20261126_abc").endswith(
+        "/l20261126_abc/Assets/LocalizePatch/LocalizePatchInfo.json"
+    )
+
+
+def test_localize_update_uses_token_scoped_zip_and_blocks_traversal(
+    tmp_path, monkeypatch
+):
     game_dir = make_game(tmp_path)
     work_dir = tmp_path / "work"
     token = "l20260805_current"
+    payload = b'{"ok": true}'
+    root_payload = b'{"ui": ["BattleUIText"]}'
+    etc_payload = b'{"voice": {}}'
+    patch_info = {
+        "Version": "0.1",
+        "Files": {
+            "Assets/Resources_moved/Localize/en/story/chapter.json": {
+                "Hash": hashlib.md5(payload).hexdigest(),
+                "Size": len(payload),
+            },
+            "Assets/Resources_moved/Localize/RemoteLocalizeFileList.json": {
+                "Hash": hashlib.md5(root_payload).hexdigest(),
+                "Size": len(root_payload),
+            },
+            "Assets/Resources_moved/Localize/etc/VoiceTable.json": {
+                "Hash": hashlib.md5(etc_payload).hexdigest(),
+                "Size": len(etc_payload),
+            },
+        },
+    }
+    requested = []
+
+    def fake_http_get(url, include_xrw, timeout=60):
+        requested.append(url)
+        if url.endswith("Assets/LocalizePatch/LocalizePatchInfo.json"):
+            return json.dumps(patch_info).encode("utf-8")
+        if url.endswith("Assets/Resources_moved/Localize/RemoteLocalizeFileList.json"):
+            return root_payload
+        if url.endswith("Assets/Resources_moved/Localize/etc/VoiceTable.json"):
+            return etc_payload
+        raise AssertionError("unexpected url: {}".format(url))
+
+    monkeypatch.setattr(updater_core, "http_get", fake_http_get)
     zip_dir = work_dir / "downloads" / token
     zip_dir.mkdir(parents=True)
     zip_path = zip_dir / "localize_en.zip"
     with zipfile.ZipFile(zip_path, "w") as archive:
-        archive.writestr("LocalizeTemp_en/story/chapter.json", b'{"ok": true}')
+        archive.writestr("LocalizeTemp_en/story/chapter.json", payload)
         archive.writestr("LocalizeTemp_en/../escaped.txt", b"blocked")
         archive.writestr("LocalizeTemp_en/C:/escaped.txt", b"blocked")
 
@@ -130,9 +178,122 @@ def test_localize_update_uses_token_scoped_zip_and_blocks_traversal(tmp_path):
         / "story"
         / "chapter.json"
     )
-    assert result == {"updated": 1, "failed": 0, "failed_items": [], "retried": 0}
-    assert destination.read_bytes() == b'{"ok": true}'
+    assert destination.read_bytes() == payload
     assert not (destination.parent.parent / "escaped.txt").exists()
+    assert result["updated"] == 1
+    assert result["failed"] == 0
+    assert result["failed_items"] == []
+    assert result["retried"] == 0
+    assert result["patch_info_version"] == "0.1"
+    assert result["zip_report"]["en"] == {
+        "files": 1,
+        "hash_mismatch": 0,
+        "not_in_patch_info": 0,
+    }
+    root_destination = (
+        game_dir
+        / "LimbusCompany_Data"
+        / "Assets"
+        / "Resources_moved"
+        / "Localize"
+        / "RemoteLocalizeFileList.json"
+    )
+    assert root_destination.read_bytes() == root_payload
+    etc_destination = (
+        game_dir
+        / "LimbusCompany_Data"
+        / "Assets"
+        / "Resources_moved"
+        / "Localize"
+        / "etc"
+        / "VoiceTable.json"
+    )
+    assert etc_destination.read_bytes() == etc_payload
+    # 语言目录内的文件由 zip 负责，不能落到「根级清单文件」分支
+    assert result["root_files"] == {"updated": 2, "skipped": 0, "warnings": []}
+    assert all("/Assets/LocalizePatch/localize_" not in url for url in requested)
+
+
+def test_localize_reports_zip_hash_mismatch_without_blocking(tmp_path, monkeypatch):
+    """CDN 侧 zip 可能落后于官方清单：只告警，不阻断写入。"""
+    game_dir = make_game(tmp_path)
+    work_dir = tmp_path / "work"
+    token = "l20260805_current"
+    payload = b'{"ok": true}'
+    patch_info = {
+        "Version": "0.1",
+        "Files": {
+            "Assets/Resources_moved/Localize/en/story/chapter.json": {
+                "Hash": "0" * 32,
+                "Size": len(payload),
+            }
+        },
+    }
+
+    def fake_http_get(url, include_xrw, timeout=60):
+        if url.endswith("Assets/LocalizePatch/LocalizePatchInfo.json"):
+            return json.dumps(patch_info).encode("utf-8")
+        raise AssertionError("unexpected url: {}".format(url))
+
+    monkeypatch.setattr(updater_core, "http_get", fake_http_get)
+    zip_dir = work_dir / "downloads" / token
+    zip_dir.mkdir(parents=True)
+    with zipfile.ZipFile(zip_dir / "localize_en.zip", "w") as archive:
+        archive.writestr("LocalizeTemp_en/story/chapter.json", payload)
+
+    updater = ResourceUpdater(
+        game_dir,
+        work_dir=work_dir,
+        cache_dir=tmp_path / "unity-cache",
+        engine="builtin",
+    )
+    result = updater.update_localize({"tokens": {"l": token}}, ["en"])
+
+    assert result["failed"] == 0
+    assert result["zip_report"]["en"]["hash_mismatch"] == 1
+    assert (
+        game_dir
+        / "LimbusCompany_Data"
+        / "Assets"
+        / "Resources_moved"
+        / "Localize"
+        / "en"
+        / "story"
+        / "chapter.json"
+    ).read_bytes() == payload
+
+
+def test_localize_without_patch_info_still_applies_zip(tmp_path, monkeypatch):
+    game_dir = make_game(tmp_path)
+    work_dir = tmp_path / "work"
+    token = "l20260805_current"
+
+    def failing_http_get(url, include_xrw, timeout=60):
+        raise OSError("HTTP Error 404: Not Found")
+
+    monkeypatch.setattr(updater_core, "http_get", failing_http_get)
+    zip_dir = work_dir / "downloads" / token
+    zip_dir.mkdir(parents=True)
+    with zipfile.ZipFile(zip_dir / "localize_en.zip", "w") as archive:
+        archive.writestr("LocalizeTemp_en/story/chapter.json", b'{"ok": true}')
+
+    updater = ResourceUpdater(
+        game_dir,
+        work_dir=work_dir,
+        cache_dir=tmp_path / "unity-cache",
+        engine="builtin",
+    )
+    result = updater.update_localize({"tokens": {"l": token}}, ["en"])
+
+    assert result["updated"] == 1
+    assert result["failed"] == 0
+    assert result["zip_report"]["en"] == {
+        "files": 1,
+        "hash_mismatch": 0,
+        "not_in_patch_info": 0,
+    }
+    assert result["root_files"] == {"updated": 0, "skipped": 0, "warnings": []}
+    assert result["patch_info_version"] is None
 
 
 def test_manifest_uses_catalog_url_from_settings(tmp_path, monkeypatch):
